@@ -7,10 +7,25 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
-const command = `"C:\Program Files\CueDex\CueDex.exe" --hook codex`
+// harness is the command these tests install: a path holding no character
+// PowerShell would misread, so the Windows line is the bare form an earlier
+// build also wrote.
+func harness() StopCommand {
+	return CodexIntegration{Exe: `C:\Apps\CueDex\CueDex.exe`}.Command()
+}
+
+// spaced is a command whose path holds a space, the case the quoted Windows
+// line exists to survive.
+func spaced() StopCommand {
+	return CodexIntegration{Exe: `C:\Program Files\CueDex\CueDex.exe`}.Command()
+}
+
+// command is the Windows line the tests expect on disk for harness.
+var command = harness().Windows
 
 // decode parses a hooks file for comparison. Numbers keep their text, so a
 // timeout the user wrote as 3 is still 3.
@@ -26,18 +41,20 @@ func decode(t *testing.T, data []byte) any {
 }
 
 func TestAddStopHookStartsAnEmptyFile(t *testing.T) {
-	data, err := AddStopHook(nil, command)
+	data, err := AddStopHook(nil, harness())
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A path PowerShell reads as a plain command name stays bare: that line is
+	// the one earlier builds wrote, and Codex's trust is recorded against it.
 	want := `{
   "hooks": {
     "Stop": [
       {
         "hooks": [
           {
-            "command": "\"C:\\Program Files\\CueDex\\CueDex.exe\" --hook codex",
-            "commandWindows": "\"C:\\Program Files\\CueDex\\CueDex.exe\" --hook codex",
+            "command": "'C:\\Apps\\CueDex\\CueDex.exe' --hook codex",
+            "commandWindows": "C:\\Apps\\CueDex\\CueDex.exe --hook codex",
             "timeout": 3,
             "type": "command"
           }
@@ -50,17 +67,30 @@ func TestAddStopHookStartsAnEmptyFile(t *testing.T) {
 	if string(data) != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", data, want)
 	}
-	if present, err := HasStopHook(data, command); err != nil || !present {
+	if present, err := HasStopHook(data, harness()); err != nil || !present {
 		t.Fatalf("present %v, err %v", present, err)
 	}
 }
 
-func TestAddStopHookIsIdempotent(t *testing.T) {
-	once, err := AddStopHook(nil, command)
+func TestAddStopHookQuotesAPathPowerShellWouldMisread(t *testing.T) {
+	data, err := AddStopHook(nil, spaced())
 	if err != nil {
 		t.Fatal(err)
 	}
-	twice, err := AddStopHook(once, command)
+	root := decode(t, data).(map[string]any)
+	handlers := root["hooks"].(map[string]any)["Stop"].([]any)[0].(map[string]any)["hooks"].([]any)
+	got := handlers[0].(map[string]any)
+	if want := "& 'C:\\Program Files\\CueDex\\CueDex.exe' --hook codex"; got["commandWindows"] != want {
+		t.Fatalf("commandWindows = %v, want %v", got["commandWindows"], want)
+	}
+}
+
+func TestAddStopHookIsIdempotent(t *testing.T) {
+	once, err := AddStopHook(nil, harness())
+	if err != nil {
+		t.Fatal(err)
+	}
+	twice, err := AddStopHook(once, harness())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +113,7 @@ func TestAddStopHookKeepsEverythingElse(t *testing.T) {
   },
   "somethingElse": {"nested": [1, 2.5, true]}
 }`)
-	updated, err := AddStopHook(user, command)
+	updated, err := AddStopHook(user, harness())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,11 +151,11 @@ func TestRemoveStopHookRestoresTheFile(t *testing.T) {
   }
 }
 `)
-	installed, err := AddStopHook(user, command)
+	installed, err := AddStopHook(user, harness())
 	if err != nil {
 		t.Fatal(err)
 	}
-	removed, err := RemoveStopHook(installed, command)
+	removed, err := RemoveStopHook(installed, harness())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,11 +165,11 @@ func TestRemoveStopHookRestoresTheFile(t *testing.T) {
 }
 
 func TestRemoveStopHookLeavesAnEmptyFileAsNil(t *testing.T) {
-	installed, err := AddStopHook(nil, command)
+	installed, err := AddStopHook(nil, harness())
 	if err != nil {
 		t.Fatal(err)
 	}
-	removed, err := RemoveStopHook(installed, command)
+	removed, err := RemoveStopHook(installed, harness())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +183,7 @@ func TestRemoveStopHookKeepsAGroupThatStillHasHandlers(t *testing.T) {
 		{"type":"command","command":"say done"},
 		{"type":"command","command":"` + escape(command) + `"}
 	]}]}}`)
-	removed, err := RemoveStopHook(data, command)
+	removed, err := RemoveStopHook(data, harness())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,12 +200,144 @@ func TestRemoveStopHookKeepsAGroupThatStillHasHandlers(t *testing.T) {
 
 func TestRemoveStopHookIgnoresAnotherAppsEntry(t *testing.T) {
 	other := []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"\"C:\\Other\\other.exe\" --hook codex"}]}]}}`)
-	removed, err := RemoveStopHook(other, command)
+	removed, err := RemoveStopHook(other, harness())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(decode(t, removed), decode(t, other)) {
 		t.Fatalf("someone else's hook was removed: %s", removed)
+	}
+}
+
+// An earlier build wrote the path in double quotes on Windows, which PowerShell
+// cannot run. An upgrade must recognise that line and rewrite it in place, so
+// the broken handler is repaired rather than duplicated.
+func TestInstallRepairsTheQuotedLineEarlierBuildsWrote(t *testing.T) {
+	broken := []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command",
+		"command":"\"C:\\Apps\\CueDex\\CueDex.exe\" --hook codex",
+		"commandWindows":"\"C:\\Apps\\CueDex\\CueDex.exe\" --hook codex",
+		"timeout":3}]}]}}`)
+	// The broken line is not what this build writes, so it is not "installed".
+	if present, err := HasStopHook(broken, harness()); err != nil || present {
+		t.Fatalf("a broken line was reported as the current install: present %v, err %v", present, err)
+	}
+	repaired, err := AddStopHook(broken, harness())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if present, err := HasStopHook(repaired, harness()); err != nil || !present {
+		t.Fatalf("the repair was not recognised: present %v, err %v", present, err)
+	}
+	// Exactly one handler, repaired in place, and none left broken.
+	groups := decode(t, repaired).(map[string]any)["hooks"].(map[string]any)["Stop"].([]any)
+	if len(groups) != 1 {
+		t.Fatalf("Stop has %d groups, want the one it started with", len(groups))
+	}
+	handlers := groups[0].(map[string]any)["hooks"].([]any)
+	if len(handlers) != 1 {
+		t.Fatalf("Stop has %d handlers, want one", len(handlers))
+	}
+	got := handlers[0].(map[string]any)
+	if got["commandWindows"] != harness().Windows {
+		t.Fatalf("commandWindows = %v", got["commandWindows"])
+	}
+}
+
+// A bare path written by an earlier build already runs, and Codex recorded its
+// trust against that exact line. Installing must leave it alone, not rewrite it
+// into the call operator form: a rewritten line loses the trust and Codex then
+// skips the hook without saying so.
+func TestInstallKeepsABareLineThatAlreadyWorks(t *testing.T) {
+	bare := []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command",
+		"command":"'C:\\Apps\\CueDex\\CueDex.exe' --hook codex",
+		"commandWindows":"C:\\Apps\\CueDex\\CueDex.exe --hook codex",
+		"timeout":3}]}]}}`)
+	if present, err := HasStopHook(bare, harness()); err != nil || !present {
+		t.Fatalf("a working line was not recognised: present %v, err %v", present, err)
+	}
+	installed, err := AddStopHook(bare, harness())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only the rendering may differ; the lines Codex runs must be the ones it
+	// already trusted.
+	if !reflect.DeepEqual(decode(t, installed), decode(t, bare)) {
+		t.Fatalf("a working line was rewritten:\n%s\nwant\n%s", installed, bare)
+	}
+}
+
+// The quoted call the first PowerShell-safe build wrote must still be
+// recognised, so an upgrade from that build converges instead of duplicating.
+func TestInstallRecognisesTheQuotedCallAnEarlierBuildWrote(t *testing.T) {
+	earlier := []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command",
+		"command":"'C:\\Program Files\\CueDex\\CueDex.exe' --hook codex",
+		"commandWindows":"& 'C:\\Program Files\\CueDex\\CueDex.exe' --hook codex",
+		"timeout":3}]}]}}`)
+	installed, err := AddStopHook(earlier, spaced())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if present, err := HasStopHook(installed, spaced()); err != nil || !present {
+		t.Fatalf("the earlier line was not recognised: present %v, err %v", present, err)
+	}
+	groups := decode(t, installed).(map[string]any)["hooks"].(map[string]any)["Stop"].([]any)
+	handlers := groups[0].(map[string]any)["hooks"].([]any)
+	if len(groups) != 1 || len(handlers) != 1 {
+		t.Fatalf("the upgrade duplicated the handler: %d groups, %d handlers", len(groups), len(handlers))
+	}
+}
+
+// Uninstalling has to remove a line an earlier build left, or the user is stuck
+// with a handler the panel says is gone.
+func TestUninstallRemovesTheLineEarlierBuildsWrote(t *testing.T) {
+	broken := []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command",
+		"command":"\"C:\\Apps\\CueDex\\CueDex.exe\" --hook codex",
+		"commandWindows":"\"C:\\Apps\\CueDex\\CueDex.exe\" --hook codex"}]}]}}`)
+	removed, err := RemoveStopHook(broken, harness())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != nil {
+		t.Fatalf("the broken line was left behind: %s", removed)
+	}
+}
+
+// A bare path is the other form an earlier build could leave, and it must be
+// recognised too.
+func TestHasStopHookAcceptsABarePath(t *testing.T) {
+	bare := []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command",
+		"command":"'C:\\Apps\\CueDex\\CueDex.exe' --hook codex",
+		"commandWindows":"C:\\Apps\\CueDex\\CueDex.exe --hook codex"}]}]}}`)
+	if present, err := HasStopHook(bare, harness()); err != nil || !present {
+		t.Fatalf("a bare path was not recognised: present %v, err %v", present, err)
+	}
+}
+
+// A plain path stays bare, so a build that has not changed the line keeps the
+// trust Codex already recorded. Only a path PowerShell would misread is quoted.
+func TestWindowsLineIsBareUnlessPowerShellWouldMisreadIt(t *testing.T) {
+	for _, exe := range []string{
+		`C:\Apps\CueDex\CueDex.exe`,
+		`D:\APP\CueDex\CueDex.exe`,
+		`C:\Program Files\CueDex\CueDex.exe`,
+		`C:\O'Brien\$utils&CueDex.exe`,
+	} {
+		command := CodexIntegration{Exe: exe}.Command()
+		want := exe + " --hook codex"
+		if powerShellNeedsQuoting(exe) {
+			want = "& '" + strings.ReplaceAll(exe, "'", "''") + "' --hook codex"
+		}
+		if command.Windows != want {
+			t.Errorf("Windows line for %q:\n got %s\nwant %s", exe, command.Windows, want)
+		}
+		// Whatever the path, Codex must read the line back as this app's.
+		data, err := AddStopHook(nil, command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if present, err := HasStopHook(data, command); err != nil || !present {
+			t.Errorf("%q was not recognised after install: present %v, err %v", exe, present, err)
+		}
 	}
 }
 
@@ -188,10 +350,10 @@ func TestStopHookRejectsAFileItDoesNotUnderstand(t *testing.T) {
 		"handler not object":  `{"hooks": {"Stop": [{"hooks": [1]}]}}`,
 		"top level array":     `[]`,
 	} {
-		if _, err := AddStopHook([]byte(data), command); !errors.Is(err, ErrInvalidHooks) {
+		if _, err := AddStopHook([]byte(data), harness()); !errors.Is(err, ErrInvalidHooks) {
 			t.Errorf("%s: err %v, want ErrInvalidHooks", name, err)
 		}
-		if _, err := RemoveStopHook([]byte(data), command); !errors.Is(err, ErrInvalidHooks) {
+		if _, err := RemoveStopHook([]byte(data), harness()); !errors.Is(err, ErrInvalidHooks) {
 			t.Errorf("%s: remove err %v, want ErrInvalidHooks", name, err)
 		}
 	}
@@ -223,6 +385,32 @@ func TestInstallAndUninstallOnDisk(t *testing.T) {
 	}
 	if installed, err := integration.Installed(); err != nil || installed {
 		t.Fatalf("after uninstall: installed %v, err %v", installed, err)
+	}
+	if _, err := os.Stat(integration.HooksPath()); !os.IsNotExist(err) {
+		t.Fatalf("the file we created was left behind: %v", err)
+	}
+}
+
+// A path with a space is installed, and uninstalled, just as cleanly: the error
+// only says the path itself is fine, the Windows line is the quoted call.
+func TestInstallAndUninstallOnDiskWithASpacedPath(t *testing.T) {
+	home := t.TempDir()
+	integration := CodexIntegration{Home: home, Exe: `C:\Program Files\CueDex\CueDex.exe`}
+	if err := integration.Install(); err != nil {
+		t.Fatal(err)
+	}
+	if installed, err := integration.Installed(); err != nil || !installed {
+		t.Fatalf("installed %v, err %v", installed, err)
+	}
+	data, err := os.ReadFile(integration.HooksPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"commandWindows": "& 'C:\\Program Files\\CueDex\\CueDex.exe' --hook codex"`) {
+		t.Fatalf("the spaced path was not quoted:\n%s", data)
+	}
+	if err := integration.Uninstall(); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := os.Stat(integration.HooksPath()); !os.IsNotExist(err) {
 		t.Fatalf("the file we created was left behind: %v", err)

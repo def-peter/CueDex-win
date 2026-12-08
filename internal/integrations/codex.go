@@ -43,10 +43,61 @@ func (c CodexIntegration) HooksPath() string {
 	return filepath.Join(c.Home, "hooks.json")
 }
 
-// Command is the one line cmd.exe runs. It carries no shell metacharacters,
-// prints nothing, and exits 0.
-func (c CodexIntegration) Command() string {
-	return `"` + c.Exe + `" --hook codex`
+// StopCommand is what one Stop handler carries. Codex runs commandWindows on
+// Windows and command elsewhere, and the two shells read a path differently.
+type StopCommand struct {
+	// Exe is the executable both lines name, kept so a handler written by an
+	// earlier build can be recognised and replaced.
+	Exe string
+	// Windows is the line Codex runs on Windows, through PowerShell. A bare
+	// path is what is written whenever the path is plain, because rewriting a
+	// line that already works would lose the trust Codex recorded for it and
+	// leave the hook silently skipped. PowerShell reads a bare path with a
+	// space as a command name, so such a path is called through the call
+	// operator, with single quotes keeping $ and & literal.
+	Windows string
+	// POSIX is run by sh, where quoting the path is already the right form.
+	POSIX string
+}
+
+// powerShellQuote quotes a path the way PowerShell reads it. Everything inside
+// single quotes is literal, and a quote itself is escaped by doubling it.
+func powerShellQuote(path string) string {
+	return "'" + strings.ReplaceAll(path, "'", "''") + "'"
+}
+
+// posixQuote quotes a path for sh. Inside single quotes every character is
+// literal; a quote itself is closed, escaped and reopened.
+func posixQuote(path string) string {
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+}
+
+// Command is the Stop handler this build writes.
+func (c CodexIntegration) Command() StopCommand {
+	windows := c.Exe + " " + hookArguments
+	if powerShellNeedsQuoting(c.Exe) {
+		windows = "& " + powerShellQuote(c.Exe) + " " + hookArguments
+	}
+	return StopCommand{
+		Exe:     c.Exe,
+		Windows: windows,
+		POSIX:   posixQuote(c.Exe) + " " + hookArguments,
+	}
+}
+
+// powerShellNeedsQuoting reports whether PowerShell would misread a bare path.
+// A path of letters, digits and the separators below is already a plain
+// command name to the parser.
+func powerShellNeedsQuoting(path string) bool {
+	for _, r := range path {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '\\', r == '/', r == ':', r == '.', r == '_', r == '-':
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // Detected reports whether Codex looks installed on this machine. Installing
@@ -116,8 +167,10 @@ func (c CodexIntegration) Uninstall() error {
 	return writeAtomic(c.HooksPath(), updated)
 }
 
-// HasStopHook reports whether data already contains this app's Stop handler.
-func HasStopHook(data []byte, command string) (bool, error) {
+// HasStopHook reports whether data already carries the exact lines this build
+// writes. A handler left by an earlier build does not count: Install replaces
+// it, and reporting it as installed here is what would keep it in place.
+func HasStopHook(data []byte, command StopCommand) (bool, error) {
 	root, err := parseHooks(data)
 	if err != nil {
 		return false, err
@@ -136,7 +189,7 @@ func HasStopHook(data []byte, command string) (bool, error) {
 			return false, err
 		}
 		for _, handler := range handlers {
-			if isManagedHandler(handler, command) {
+			if isCurrentHandler(handler, command) {
 				return true, nil
 			}
 		}
@@ -144,10 +197,12 @@ func HasStopHook(data []byte, command string) (bool, error) {
 	return false, nil
 }
 
-// AddStopHook returns data with one Stop handler for command. When the handler
-// is already there, data is returned unchanged, so a second install leaves the
-// file byte for byte as it was.
-func AddStopHook(data []byte, command string) ([]byte, error) {
+// AddStopHook returns data with one Stop handler for command. The handler is
+// put where an earlier build's handler already sits, so an upgrade repairs the
+// line in place instead of leaving the old one beside it. When the current
+// handler is already there, data is returned unchanged, so a second install
+// leaves the file byte for byte as it was.
+func AddStopHook(data []byte, command StopCommand) ([]byte, error) {
 	root, err := parseHooks(data)
 	if err != nil {
 		return nil, err
@@ -160,28 +215,55 @@ func AddStopHook(data []byte, command string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	present, err := HasStopHook(data, command)
+	handler := map[string]any{
+		"type":           "command",
+		"command":        command.POSIX,
+		"commandWindows": command.Windows,
+		"timeout":        json.Number("3"),
+	}
+	placed := false
+	var out []any
+	for _, group := range groups {
+		handlers, err := groupHandlers(group)
+		if err != nil {
+			return nil, err
+		}
+		var kept []any
+		for _, existing := range handlers {
+			if !isManagedHandler(existing, command) {
+				kept = append(kept, existing)
+				continue
+			}
+			if placed {
+				// A second line of ours is redundant once one is installed.
+				continue
+			}
+			kept = append(kept, handler)
+			placed = true
+		}
+		if len(kept) > 0 {
+			group["hooks"] = kept
+			out = append(out, group)
+		}
+	}
+	if !placed {
+		out = append(out, map[string]any{"hooks": []any{handler}})
+	}
+	table["Stop"] = out
+	root["hooks"] = table
+	updated, err := marshalHooks(root)
 	if err != nil {
 		return nil, err
 	}
-	if present {
+	if placed && bytes.Equal(updated, data) {
 		return data, nil
 	}
-	handler := map[string]any{
-		"type":           "command",
-		"command":        command,
-		"commandWindows": command,
-		"timeout":        json.Number("3"),
-	}
-	groups = append(groups, map[string]any{"hooks": []any{handler}})
-	table["Stop"] = groups
-	root["hooks"] = table
-	return marshalHooks(root)
+	return updated, nil
 }
 
 // RemoveStopHook returns data without this app's Stop handler, or nil when
 // nothing else is left in the file.
-func RemoveStopHook(data []byte, command string) ([]byte, error) {
+func RemoveStopHook(data []byte, command StopCommand) ([]byte, error) {
 	root, err := parseHooks(data)
 	if err != nil {
 		return nil, err
@@ -300,31 +382,94 @@ func groupHandlers(group map[string]any) ([]map[string]any, error) {
 	return handlers, nil
 }
 
-// isManagedHandler says a handler is this app's: the exact line this build
-// writes, or one left by another CueDex install for the same entry point.
-func isManagedHandler(handler map[string]any, command string) bool {
+// isCurrentHandler says a handler carries exactly the line Codex runs on this
+// platform. Only that line decides whether the hook runs, and only it is part
+// of the trust Codex records: the other field is ignored here, so a file that
+// differs only in it is still this build's install and is left alone.
+func isCurrentHandler(handler map[string]any, command StopCommand) bool {
+	return effectiveWindowsLine(handler) == command.Windows
+}
+
+// effectiveWindowsLine is the line Codex runs on Windows: commandWindows when
+// the handler carries one, and command otherwise, which is the fallback
+// discovery applies.
+func effectiveWindowsLine(handler map[string]any) string {
+	if windows, ok := handler["commandWindows"].(string); ok && windows != "" {
+		return windows
+	}
+	command, _ := handler["command"].(string)
+	return command
+}
+
+// isManagedHandler says a handler is this app's. Besides the two lines this
+// build writes, it accepts the forms earlier builds left behind: a bare path,
+// the single-quoted call the first PowerShell-safe build wrote, and the double
+// quoted path the first build wrote, which PowerShell cannot run. Recognising
+// all of them is what lets an upgrade replace a line instead of adding a second
+// one beside it, and lets an uninstall remove what an older install left.
+func isManagedHandler(handler map[string]any, command StopCommand) bool {
 	for _, field := range []string{"command", "commandWindows"} {
 		value, ok := handler[field].(string)
 		if !ok {
 			continue
 		}
-		if value == command {
+		if value == command.Windows || value == command.POSIX {
 			return true
 		}
-		lower := strings.ToLower(value)
-		if strings.Contains(lower, "cuedex") && strings.HasSuffix(strings.TrimSpace(lower), "--hook codex") {
+		if namesExe(value, command.Exe) {
 			return true
 		}
 	}
 	return false
 }
 
+// namesExe reports whether a Stop line runs exe. The line must end with this
+// app's argument, and what precedes it must be that path in one of the three
+// spellings a shell accepts: bare, double quoted or single quoted, optionally
+// behind PowerShell's call operator.
+func namesExe(value, exe string) bool {
+	if exe == "" {
+		return false
+	}
+	trimmed := strings.TrimSpace(value)
+	if !strings.HasSuffix(trimmed, hookArguments) {
+		return false
+	}
+	head := strings.TrimSpace(strings.TrimSuffix(trimmed, hookArguments))
+	head = strings.TrimSpace(strings.TrimPrefix(head, "&"))
+	if len(head) < 2 {
+		return false
+	}
+	switch head[0] {
+	case '"':
+		if head[len(head)-1] != '"' {
+			return false
+		}
+		head = strings.ReplaceAll(head[1:len(head)-1], `""`, `"`)
+	case '\'':
+		if head[len(head)-1] != '\'' {
+			return false
+		}
+		head = strings.ReplaceAll(head[1:len(head)-1], "''", "'")
+	}
+	return strings.EqualFold(head, exe)
+}
+
+// hookArguments is the argument the Stop handler passes this executable.
+const hookArguments = "--hook codex"
+
+// marshalHooks renders the file the way Codex reads it. HTML escaping is
+// turned off: a Stop command holds & when it uses PowerShell's call operator,
+// and \u0026 in the file would be unreadable to the person who opens it.
 func marshalHooks(root map[string]any) ([]byte, error) {
-	data, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(root); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidHooks, err)
 	}
-	return append(data, '\n'), nil
+	return buffer.Bytes(), nil
 }
 
 // backupOnce keeps the user's file as it was before the first install. It is
