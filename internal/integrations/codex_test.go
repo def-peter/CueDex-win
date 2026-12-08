@@ -266,6 +266,30 @@ func TestInstallKeepsABareLineThatAlreadyWorks(t *testing.T) {
 	}
 }
 
+// A path written in another letter case is the same file on Windows. Codex tied
+// its trust to the exact bytes it runs, and this app can be launched through a
+// registry entry that spells the path differently, so the spelling on disk must
+// be left alone as long as the line runs.
+func TestInstallKeepsTheLineWhenOnlyTheLetterCaseDiffers(t *testing.T) {
+	onDisk := []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command",
+		"command":"'D:\\APP\\CueDex\\CueDex.exe' --hook codex",
+		"commandWindows":"D:\\APP\\CueDex\\CueDex.exe --hook codex",
+		"timeout":3}]}]}}`)
+	// The registry starts this app through D:\APP\cuedex\CueDex.exe, so its own
+	// path arrives in another case.
+	lowercase := CodexIntegration{Exe: `D:\APP\cuedex\CueDex.exe`}.Command()
+	if present, err := HasStopHook(onDisk, lowercase); err != nil || !present {
+		t.Fatalf("a line differing only in case was not recognised: present %v, err %v", present, err)
+	}
+	installed, err := AddStopHook(onDisk, lowercase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decode(t, installed), decode(t, onDisk)) {
+		t.Fatalf("a working line was rewritten for its case:\n%s\nwant\n%s", installed, onDisk)
+	}
+}
+
 // The quoted call the first PowerShell-safe build wrote must still be
 // recognised, so an upgrade from that build converges instead of duplicating.
 func TestInstallRecognisesTheQuotedCallAnEarlierBuildWrote(t *testing.T) {

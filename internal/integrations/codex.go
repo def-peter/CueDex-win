@@ -108,7 +108,7 @@ func (c CodexIntegration) Detected() bool {
 	return err == nil && info.IsDir()
 }
 
-// Installed reports whether the Stop hook is present.
+// Installed reports whether the Stop hook is present and will run.
 func (c CodexIntegration) Installed() (bool, error) {
 	data, err := os.ReadFile(c.HooksPath())
 	if os.IsNotExist(err) {
@@ -238,7 +238,14 @@ func AddStopHook(data []byte, command StopCommand) ([]byte, error) {
 				// A second line of ours is redundant once one is installed.
 				continue
 			}
-			kept = append(kept, handler)
+			if isCurrentHandler(existing, command) {
+				// The line already runs. Keep it exactly as it is, spelling
+				// included: Codex tied its trust to these bytes, and a rewrite
+				// the two spellings do not require would drop the hook.
+				kept = append(kept, existing)
+			} else {
+				kept = append(kept, handler)
+			}
 			placed = true
 		}
 		if len(kept) > 0 {
@@ -382,12 +389,23 @@ func groupHandlers(group map[string]any) ([]map[string]any, error) {
 	return handlers, nil
 }
 
-// isCurrentHandler says a handler carries exactly the line Codex runs on this
-// platform. Only that line decides whether the hook runs, and only it is part
-// of the trust Codex records: the other field is ignored here, so a file that
-// differs only in it is still this build's install and is left alone.
+// isCurrentHandler says a handler already runs through the line this build
+// writes. The comparison ignores case on Windows: the same file has two legal
+// spellings, and the app is launched through a registry entry that does not
+// have to repeat the spelling the hook recorded. Rewriting the line for that
+// alone would lose the trust Codex tied to it.
 func isCurrentHandler(handler map[string]any, command StopCommand) bool {
-	return effectiveWindowsLine(handler) == command.Windows
+	return sameLine(effectiveWindowsLine(handler), command.Windows)
+}
+
+// sameLine compares two command lines the way the platform does: Windows
+// spells a path case-insensitively, so the letter case of a path is not part of
+// the line Codex runs.
+func sameLine(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return strings.EqualFold(a, b)
 }
 
 // effectiveWindowsLine is the line Codex runs on Windows: commandWindows when
@@ -413,7 +431,7 @@ func isManagedHandler(handler map[string]any, command StopCommand) bool {
 		if !ok {
 			continue
 		}
-		if value == command.Windows || value == command.POSIX {
+		if sameLine(value, command.Windows) || sameLine(value, command.POSIX) {
 			return true
 		}
 		if namesExe(value, command.Exe) {
